@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 340" fill="none">
+  <circle cx="210" cy="170" r="150" fill="#E6F3EC"/>
+  <circle cx="210" cy="170" r="105" fill="#D2EADD"/>
+  <!-- cesta -->
+  <path d="M110 180h200l-22 92a16 16 0 0 1-15.6 12.4H147.6A16 16 0 0 1 132 272.4L110 180z" fill="#0F6B4F"/>
+  <path d="M100 172h220" stroke="#0B5039" stroke-width="14" stroke-linecap="round"/>
+  <path d="M150 206l8 58M185 206l3 58M235 206l-3 58M270 206l-8 58" stroke="#3E9B77" stroke-width="5" stroke-linecap="round"/>
+  <!-- pan -->
+  <ellipse cx="170" cy="150" rx="46" ry="24" fill="#E9A23B"/>
+  <path d="M142 142l10 14M162 136l10 16M184 136l8 16" stroke="#C47F1E" stroke-width="5" stroke-linecap="round"/>
+  <!-- manzana -->
+  <circle cx="248" cy="146" r="28" fill="#E4573D"/>
+  <path d="M248 120c2-8 8-14 16-14" stroke="#0B5039" stroke-width="5" stroke-linecap="round"/>
+  <path d="M252 118c8-8 20-6 24 0-8 6-18 6-24 0z" fill="#7BD389"/>
+  <!-- zanahoria -->
+  <path d="M286 160l40-58 10 8-44 54z" fill="#F08A24"/>
+  <path d="M330 100l10-14M336 106l16-6M326 96l-2-14" stroke="#3E9B77" stroke-width="5" stroke-linecap="round"/>
+  <!-- hojas -->
+  <path d="M120 120c10-26 34-38 58-34-8 24-32 38-58 34z" fill="#7BD389"/>
+  <!-- flecha de rescate -->
+  <path d="M70 90c30-50 100-70 150-50" stroke="#F6B73C" stroke-width="8" stroke-linecap="round" stroke-dasharray="2 16"/>
+  <path d="M214 26l16 16-22 6z" fill="#F6B73C"/>
+</svg>
