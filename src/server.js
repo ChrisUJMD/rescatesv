@@ -246,6 +246,21 @@ function crearApp(store) {
       redirigir(res, '/panel', [flashCookie(r ? 'ok' : 'error', r ? (accion === 'entregar' ? 'Entrega confirmada. ¡Gracias por rescatar alimentos!' : 'Publicación cancelada.') : 'No se pudo actualizar la donación.')]);
     }],
 
+    // ----- administración (grupo "administradores" de Cognito)
+    ['GET', /^\/admin$/, async (req, res, ctx) => {
+      if (!ctx.user) return redirigir(res, '/login');
+      if (!ctx.user.admin) throw new HttpError(403, 'Esta sección es solo para administradores');
+      const [estadisticas, orgs, donaciones] = await Promise.all([store.estadisticas(), store.listarOrgs(), store.listarTodas({ limite: 100 })]);
+      pagina(res, ctx, 'Administración', views.admin({ estadisticas, orgs, donaciones, csrf: ctx.csrf, user: ctx.user }));
+    }],
+    ['POST', /^\/admin\/donaciones\/(\d+)\/cancelar$/, async (req, res, ctx, url, m) => {
+      exigirSesion(ctx);
+      if (!ctx.user.admin) throw new HttpError(403, 'Esta sección es solo para administradores');
+      exigirCsrf(ctx, await leerFormulario(req));
+      const r = await store.cancelarAdmin(m[1]);
+      redirigir(res, '/admin', [flashCookie(r ? 'ok' : 'error', r ? `Publicación #${r.id} dada de baja.` : 'No se pudo dar de baja.')]);
+    }],
+
     // ----- API REST v1
     ['GET', /^\/api\/v1\/salud$/, async (req, res) => {
       let db = 'ok';
@@ -273,6 +288,11 @@ function crearApp(store) {
       try { body = JSON.parse(await leerCuerpo(req)); } catch { throw new HttpError(400, 'JSON inválido'); }
       const d = await store.crearDonacion({ ...validarDonacion(body), donante_sub: claims.sub });
       json(res, 201, publica(d), { extra: { Location: `/api/v1/donaciones/${d.id}` } });
+    }],
+    ['GET', /^\/api\/v1\/admin\/organizaciones$/, async (req, res) => {
+      const claims = await apiUsuario(req);
+      if (!auth.esAdmin(claims)) throw new HttpError(403, 'Se requiere el grupo administradores');
+      json(res, 200, { organizaciones: await store.listarOrgs() });
     }],
     ['GET', /^\/api\/v1\/openapi\.json$/, async (req, res) => {
       json(res, 200, require('./openapi')(config.publicUrl), { cache: 'public, max-age=300' });

@@ -129,6 +129,15 @@ class MemoryStore {
     });
   }
   async ping() { return true; }
+  // ----- administración
+  async listarOrgs() { return [...this.orgs.values()].sort((a, b) => a.nombre.localeCompare(b.nombre)); }
+  async listarTodas({ limite = 200 } = {}) { return [...this.dons].sort((a, b) => b.id - a.id).slice(0, limite).map((d) => this._join(d)); }
+  async cancelarAdmin(id) {
+    const d = this.dons.find((x) => x.id === Number(id));
+    if (!d || !['disponible', 'reservada'].includes(d.estado)) return null;
+    d.estado = 'cancelada';
+    return this._join(d);
+  }
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -213,6 +222,16 @@ class PgStore {
     });
   }
   async ping() { await this.q('SELECT 1'); return true; }
+  // ----- administración
+  async listarOrgs() {
+    return this.q(`SELECT o.*, (SELECT COUNT(*)::int FROM donaciones d WHERE d.donante_sub=o.sub OR d.receptor_sub=o.sub) AS donaciones
+                   FROM organizaciones o ORDER BY o.nombre`);
+  }
+  async listarTodas({ limite = 200 } = {}) { return (await this.q(`${SELECT_DON} ORDER BY d.id DESC LIMIT $1`, [limite])).map(normalizar); }
+  async cancelarAdmin(id) {
+    const r = await this.q(`UPDATE donaciones SET estado='cancelada' WHERE id=$1 AND estado IN ('disponible','reservada') RETURNING id`, [id]);
+    return r.length ? this.getDonacion(id) : null;
+  }
 }
 
 function armarEstadisticas(s) {

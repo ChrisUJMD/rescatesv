@@ -19,7 +19,7 @@ function horasRestantes(iso) {
 
 function layout({ titulo, user, org, contenido, instancia, flash }) {
   const nav = user
-    ? `<a href="/panel">Mi panel</a><a href="/logout" class="btn btn-ghost">Cerrar sesión</a>`
+    ? `${user.admin ? '<a href="/admin">Administración</a>' : ''}<a href="/panel">Mi panel</a><a href="/logout" class="btn btn-ghost">Cerrar sesión</a>`
     : `<a href="/login" class="btn btn-primary">Ingresar</a>`;
   return `<!doctype html>
 <html lang="es">
@@ -208,8 +208,28 @@ function panelReceptor({ org, reservas, disponibles, csrf }) {
   </div>`;
 }
 
+function admin({ estadisticas: s, orgs, donaciones, csrf, user }) {
+  const fila = (d) => `<tr><td>${d.id}</td><td>${esc(d.titulo)}</td><td>${esc(d.donante)}</td><td>${esc(d.receptor || '—')}</td>
+    <td>${num(d.kg, 1)}</td><td><span class="pill">${esc(d.estado)}</span></td><td>${fecha(d.creado)}</td>
+    <td>${['disponible', 'reservada'].includes(d.estado) ? `<form method="post" action="/admin/donaciones/${d.id}/cancelar"><input type="hidden" name="csrf" value="${esc(csrf)}"><button class="btn btn-ghost">Dar de baja</button></form>` : ''}</td></tr>`;
+  return `<div class="wrap page">
+    <div class="sec-head"><h1>Administración</h1><span class="pill">Administrador · ${esc(user.email)}</span></div>
+    <p class="muted">Solo los miembros del grupo <code>${esc(config.cognito.adminGroup)}</code> de Amazon Cognito ven esta página.
+      Puedes revisar todas las organizaciones y dar de baja publicaciones inapropiadas.</p>
+    ${stats(s)}
+    <h2>Organizaciones (${orgs.length})</h2>
+    <table class="table"><thead><tr><th>Nombre</th><th>Tipo</th><th>Departamento</th><th>Correo</th><th>Teléfono</th></tr></thead><tbody>
+      ${orgs.map((o) => `<tr><td>${esc(o.nombre)}</td><td>${esc(o.tipo)}</td><td>${esc(o.departamento)}</td><td>${esc(o.email)}</td><td>${esc(o.telefono || '—')}</td></tr>`).join('')}
+    </tbody></table>
+    <h2>Donaciones (últimas ${donaciones.length})</h2>
+    <table class="table"><thead><tr><th>#</th><th>Título</th><th>Donante</th><th>Receptor</th><th>kg</th><th>Estado</th><th>Publicada</th><th></th></tr></thead><tbody>
+      ${donaciones.map(fila).join('')}
+    </tbody></table>
+  </div>`;
+}
+
 function api() {
-  const ep = (m, p, d, auth) => `<tr><td><span class="method m-${m.toLowerCase()}">${m}</span></td><td><code>${p}</code></td><td>${d}</td><td>${auth ? 'Bearer (Cognito)' : 'Pública'}</td></tr>`;
+  const ep = (m, p, d, auth) => `<tr><td><span class="method m-${m.toLowerCase()}">${m}</span></td><td><code>${p}</code></td><td>${d}</td><td>${auth === 'admin' ? 'Bearer · grupo administradores' : auth ? 'Bearer (Cognito)' : 'Pública'}</td></tr>`;
   return `<div class="wrap page">
     <h1>API pública de RescateSV</h1>
     <p class="lead">Datos abiertos de impacto y donaciones disponibles, para que municipalidades, ONG y medios puedan integrarlos. Especificación OpenAPI: <a href="/api/v1/openapi.json"><code>/api/v1/openapi.json</code></a></p>
@@ -221,6 +241,7 @@ function api() {
         ${ep('GET', '/api/v1/donaciones/{id}', 'Detalle de una donación.', false)}
         ${ep('POST', '/api/v1/donaciones', 'Publicar una donación desde el sistema de inventario del donante.', true)}
         ${ep('GET', '/api/v1/salud', 'Health check usado por el balanceador de carga.', false)}
+        ${ep('GET', '/api/v1/admin/organizaciones', 'Listado completo de organizaciones con contacto.', 'admin')}
       </tbody>
     </table>
     <h2>Ejemplo</h2>
@@ -262,4 +283,4 @@ function loginDev() {
   </div>`;
 }
 
-module.exports = { layout, inicio, listado, perfil, panelDonante, panelReceptor, api, acerca, error, loginDev, esc };
+module.exports = { admin, layout, inicio, listado, perfil, panelDonante, panelReceptor, api, acerca, error, loginDev, esc };

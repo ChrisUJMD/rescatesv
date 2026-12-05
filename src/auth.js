@@ -119,14 +119,20 @@ async function usuarioDesdeCookie(valor) {
     const raw = unsign(valor.slice(4));
     if (!raw) return null;
     const { sub, email } = JSON.parse(fromB64url(raw).toString());
-    return { sub, email, mfa: false, dev: true };
+    return { sub, email, mfa: false, dev: true, admin: config.devAdmins.includes(String(email).toLowerCase()) };
   }
   try {
     const p = await verificarJwt(valor, { tokenUse: 'id' });
-    return { sub: p.sub, email: p.email, exp: p.exp };
+    return { sub: p.sub, email: p.email, exp: p.exp, admin: esAdmin(p) };
   } catch {
     return null;
   }
+}
+
+// Rol administrador: pertenencia al grupo de Cognito (claim cognito:groups del token).
+function esAdmin(claims) {
+  const grupos = claims['cognito:groups'] || [];
+  return Array.isArray(grupos) && grupos.includes(config.cognito.adminGroup);
 }
 
 function cookieDev(sub, email) {
@@ -134,6 +140,7 @@ function cookieDev(sub, email) {
 }
 
 module.exports = {
+  esAdmin,
   sign, unsign, csrfToken, verificarCsrf, verificarJwt, iniciarLogin, completarLogin, urlLogout,
   usuarioDesdeCookie, cookieDev, cognitoConfigurado: () => Boolean(config.cognito.userPoolId && config.cognito.clientId && config.cognito.domain),
 };

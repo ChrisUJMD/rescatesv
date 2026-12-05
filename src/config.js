@@ -30,5 +30,9 @@ module.exports = {
     clientId: env.COGNITO_CLIENT_ID || '',
     // Dominio de la interfaz de inicio de sesión de Cognito, p. ej. https://rescatesv-123.auth.us-east-1.amazoncognito.com
     domain: (env.COGNITO_DOMAIN || '').replace(/\/$/, ''),
+    // Grupo de Cognito cuyos miembros administran la plataforma.
+    adminGroup: env.COGNITO_ADMIN_GROUP || 'administradores',
   },
+  // Solo en desarrollo (DEV_AUTH=1): correos que entran como administradores.
+  devAdmins: (env.DEV_ADMINS || 'admin@rescatesv.org').split(',').map((s) => s.trim().toLowerCase()),
 };
