@@ -72,7 +72,7 @@ function normalizar(d) {
 // ---------------------------------------------------------------- memoria
 class MemoryStore {
   constructor() { this.orgs = new Map(); this.dons = []; this.seq = 0; }
-  async init() {}
+  async init() { if (process.env.SEED_DEMO === '1') await require('./seed').sembrarMemoria(this); }
   async getOrg(sub) { return this.orgs.get(sub) || null; }
   async upsertOrg(o) { const v = { ...o, creado: new Date() }; this.orgs.set(o.sub, v); return v; }
   _join(d) {
@@ -149,6 +149,8 @@ class PgStore {
       // Bloqueo consultivo: si varias instancias arrancan a la vez, solo una crea el esquema.
       await c.query('SELECT pg_advisory_lock(424242)');
       await c.query(SCHEMA);
+      // Datos de demostración (organizaciones ficticias "demo-*"); SEED_DEMO=0 los desactiva.
+      if (process.env.SEED_DEMO !== '0') await require('./seed').sembrarPg(c);
     } finally {
       await c.query('SELECT pg_advisory_unlock(424242)').catch(() => {});
       c.release();
