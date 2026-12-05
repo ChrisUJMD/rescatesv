@@ -1,0 +1,19 @@
+{
+  "name": "rescatesv",
+  "version": "1.0.0",
+  "description": "RescateSV: plataforma de rescate de alimentos excedentes (ODS 2 - Hambre cero)",
+  "main": "src/server.js",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "DEV_AUTH=1 node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}
