@@ -21,10 +21,10 @@ Supermercados, panaderías y restaurantes desechan cada día alimentos que sigue
 ## Arquitectura en AWS
 
 ```
-Usuario ─HTTPS─► Route 53 ─► CloudFront (CDN + caché) + AWS WAF
-                                   │  encabezado secreto X-Origin-Verify
+Usuario ─HTTPS─► Cloudflare (DNS + CDN + caché en el borde)
+                                   │  HTTPS + encabezado secreto X-Origin-Verify
                                    ▼
-                    Application Load Balancer (HTTPS, 2 AZ)
+                    AWS WAF ─► Application Load Balancer (HTTPS, 2 AZ)
                          │                     │
                   EC2 (AZ a)  ◄─Auto Scaling─►  EC2 (AZ b)
                          │                     │
@@ -34,6 +34,9 @@ Respaldos: RDS automático (PITR 7 días) + AWS Backup + copia a us-west-2
 ```
 
 Toda la infraestructura está definida como código en [`infra/rescatesv.yaml`](infra/rescatesv.yaml) (AWS CloudFormation).
+
+> **Nota sobre la CDN:** el entorno AWS Academy Learner Lab no permite crear distribuciones de CloudFront
+> (`cloudfront:CreateDistribution` = implicitDeny). Por eso la CDN es Cloudflare (plan gratuito), delante del ALB.
 
 ## Estructura
 
@@ -55,10 +58,10 @@ npm test
 
 ## Seguridad aplicada
 
-- HTTPS de extremo a extremo (ACM en CloudFront y ALB, TLS 1.2+), HSTS.
+- HTTPS de extremo a extremo (certificado de borde de Cloudflare + ACM en el ALB, modo Full strict), HSTS.
 - AWS WAF: límite de tasa por IP, reputación de IP, reglas OWASP comunes, entradas maliciosas, inyección SQL.
 - MFA obligatorio (TOTP) en Amazon Cognito; la app verifica la firma RS256 del token con las JWKS.
-- El ALB solo acepta tráfico de CloudFront (lista de prefijos + encabezado secreto); EC2 solo acepta tráfico del ALB; RDS solo de EC2 y sin acceso a Internet.
+- El ALB solo acepta tráfico de la red de Cloudflare (rangos IP en el grupo de seguridad + encabezado secreto); EC2 solo acepta tráfico del ALB; RDS solo de EC2 y sin acceso a Internet.
 - Credenciales en AWS Secrets Manager. Tokens CSRF, cookies `HttpOnly; Secure; SameSite`, Content-Security-Policy estricta.
 - Discos EBS y base de datos cifrados en reposo.
 
