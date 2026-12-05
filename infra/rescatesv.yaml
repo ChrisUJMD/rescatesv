@@ -2,16 +2,14 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   RescateSV - Plataforma de rescate de alimentos (ODS 2 Hambre cero).
   Arquitectura de alta disponibilidad en IaaS: VPC en 2 zonas, ALB, Auto Scaling de EC2,
-  RDS PostgreSQL Multi-AZ, Cognito con MFA, AWS WAF, CloudFront (CDN + cache) y Route 53.
+  RDS PostgreSQL Multi-AZ, Cognito con MFA y AWS WAF. La CDN es Cloudflare (CloudFront esta
+  bloqueado en AWS Academy Learner Lab): Cloudflare -> ALB (HTTPS) -> EC2.
 
 Parameters:
   DomainName:
     Type: String
     Default: chambalink.online
-    Description: Dominio raiz (zona alojada en Route 53).
-  HostedZoneId:
-    Type: AWS::Route53::HostedZone::Id
-    Description: ID de la zona alojada publica de Route 53 del dominio.
+    Description: Dominio raiz (DNS y CDN en Cloudflare).
   CertificateArn:
     Type: String
     Description: ARN del certificado ACM (us-east-1) para el dominio y *.dominio.
@@ -51,12 +49,6 @@ Parameters:
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
-
-Mappings:
-  # Lista de prefijos administrada por AWS con las IP de CloudFront hacia los origenes.
-  CloudFrontPrefixList:
-    us-east-1: {Id: pl-3b927c52}
-    us-west-2: {Id: pl-82a045eb}
 
 Resources:
   # ===================================================================== RED (VPC en 2 zonas de disponibilidad)
@@ -136,14 +128,24 @@ Resources:
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: ALB - solo HTTPS desde CloudFront
+      GroupDescription: ALB - solo HTTPS desde la red de Cloudflare (CDN)
       VpcId: !Ref VPC
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourcePrefixListId: !FindInMap [CloudFrontPrefixList, !Ref 'AWS::Region', Id]
-          Description: HTTPS desde CloudFront
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 173.245.48.0/20, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.21.244.0/22, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.22.200.0/22, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.31.4.0/22, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 141.101.64.0/18, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 108.162.192.0/18, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 190.93.240.0/20, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 188.114.96.0/20, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 197.234.240.0/22, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 198.41.128.0/17, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 162.158.0.0/15, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.16.0.0/13, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.24.0.0/14, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 172.64.0.0/13, Description: Cloudflare}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 131.0.72.0/22, Description: Cloudflare}
       Tags: [{Key: Name, Value: rescatesv-sg-alb}]
   AppSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -295,7 +297,7 @@ Resources:
       Protocol: HTTPS
       SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
       Certificates: [{CertificateArn: !Ref CertificateArn}]
-      # Por defecto se rechaza: solo pasa el trafico que trae el encabezado secreto que agrega CloudFront.
+      # Por defecto se rechaza: solo pasa el trafico que trae el encabezado secreto que agrega Cloudflare.
       DefaultActions:
         - Type: fixed-response
           FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Acceso directo no permitido}
@@ -416,7 +418,7 @@ Resources:
     Type: AWS::WAFv2::WebACL
     Properties:
       Name: rescatesv-waf
-      Scope: CLOUDFRONT
+      Scope: REGIONAL
       DefaultAction: {Allow: {}}
       VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rescatesv-waf}
       Rules:
@@ -451,108 +453,11 @@ Resources:
             ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet}
           VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: InyeccionSQL}
 
-  # ===================================================================== CDN Y CACHE (CloudFront)
-  ApiCachePolicy:
-    Type: AWS::CloudFront::CachePolicy
+  WafAlbAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
     Properties:
-      CachePolicyConfig:
-        Name: rescatesv-api-60s
-        Comment: Cache corto para estadisticas publicas (respeta Cache-Control del origen)
-        MinTTL: 0
-        DefaultTTL: 60
-        MaxTTL: 300
-        ParametersInCacheKeyAndForwardedToOrigin:
-          EnableAcceptEncodingGzip: true
-          EnableAcceptEncodingBrotli: true
-          CookiesConfig: {CookieBehavior: none}
-          HeadersConfig: {HeaderBehavior: none}
-          QueryStringsConfig: {QueryStringBehavior: all}
-  Distribution:
-    Type: AWS::CloudFront::Distribution
-    Properties:
-      DistributionConfig:
-        Comment: RescateSV
-        Enabled: true
-        Aliases: [!Sub 'www.${DomainName}', !Ref DomainName]
-        HttpVersion: http2and3
-        IPV6Enabled: true
-        PriceClass: PriceClass_100
-        WebACLId: !GetAtt WebACL.Arn
-        ViewerCertificate:
-          AcmCertificateArn: !Ref CertificateArn
-          SslSupportMethod: sni-only
-          MinimumProtocolVersion: TLSv1.2_2021
-        Origins:
-          - Id: alb
-            DomainName: !Sub 'origin.${DomainName}'
-            CustomOriginConfig:
-              OriginProtocolPolicy: https-only
-              HTTPSPort: 443
-              OriginSSLProtocols: [TLSv1.2]
-              OriginReadTimeout: 30
-            OriginCustomHeaders:
-              - HeaderName: X-Origin-Verify
-                HeaderValue: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
-        DefaultCacheBehavior:
-          TargetOriginId: alb
-          ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
-          CachedMethods: [GET, HEAD]
-          Compress: true
-          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad         # Managed-CachingDisabled (paginas dinamicas)
-          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # Managed-AllViewer (cookies, encabezados)
-        CacheBehaviors:
-          - PathPattern: /static/*
-            TargetOriginId: alb
-            ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods: [GET, HEAD]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6         # Managed-CachingOptimized (1 ano)
-          - PathPattern: /api/v1/estadisticas
-            TargetOriginId: alb
-            ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods: [GET, HEAD]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            CachePolicyId: !Ref ApiCachePolicy
-          - PathPattern: /api/v1/openapi.json
-            TargetOriginId: alb
-            ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods: [GET, HEAD]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            CachePolicyId: !Ref ApiCachePolicy
-
-  # ===================================================================== DNS (Route 53)
-  OriginRecord:
-    Type: AWS::Route53::RecordSet
-    Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !Sub 'origin.${DomainName}'
-      Type: A
-      AliasTarget: {DNSName: !GetAtt LoadBalancer.DNSName, HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID, EvaluateTargetHealth: true}
-  WwwRecord:
-    Type: AWS::Route53::RecordSet
-    Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !Sub 'www.${DomainName}'
-      Type: A
-      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
-  WwwRecordV6:
-    Type: AWS::Route53::RecordSet
-    Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !Sub 'www.${DomainName}'
-      Type: AAAA
-      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
-  ApexRecord:
-    Type: AWS::Route53::RecordSet
-    Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !Ref DomainName
-      Type: A
-      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !GetAtt WebACL.Arn
 
   # ===================================================================== MONITOREO
   Dashboard:
@@ -570,8 +475,8 @@ Resources:
             "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","rescatesv-asg"],[".","GroupDesiredCapacity",".","."]]}},
            {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"CPU promedio del grupo (%)","region":"${AWS::Region}","stat":"Average","period":60,
             "metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","rescatesv-asg"]]}},
-           {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"WAF: permitidas vs bloqueadas","region":"us-east-1","stat":"Sum","period":300,
-            "metrics":[["AWS/WAFV2","AllowedRequests","WebACL","rescatesv-waf","Rule","ALL"],[".","BlockedRequests",".",".",".","."]]}},
+           {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"WAF: permitidas vs bloqueadas","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/WAFV2","AllowedRequests","WebACL","rescatesv-waf","Region","${AWS::Region}","Rule","ALL"],[".","BlockedRequests",".",".",".",".",".","."]]}},
            {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"RDS: conexiones y CPU","region":"${AWS::Region}","stat":"Average","period":60,
             "metrics":[["AWS/RDS","DatabaseConnections","DBInstanceIdentifier","${AWS::StackName}-db"],[".","CPUUtilization",".","."]]}}
           ]}
@@ -580,12 +485,12 @@ Resources:
 Outputs:
   SitioWeb:
     Value: !Sub 'https://www.${DomainName}'
-  CloudFrontDominio:
-    Value: !GetAtt Distribution.DomainName
-  CloudFrontId:
-    Value: !Ref Distribution
   AlbDns:
+    Description: Destino de los registros CNAME (proxied) en Cloudflare
     Value: !GetAtt LoadBalancer.DNSName
+  OriginVerifyHeader:
+    Description: Valor del encabezado X-Origin-Verify que Cloudflare debe agregar (Transform Rule)
+    Value: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
   BaseDeDatosEndpoint:
     Value: !GetAtt Database.Endpoint.Address
   CognitoUserPoolId:
