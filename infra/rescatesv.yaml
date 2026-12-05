@@ -1,0 +1,598 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  RescateSV - Plataforma de rescate de alimentos (ODS 2 Hambre cero).
+  Arquitectura de alta disponibilidad en IaaS: VPC en 2 zonas, ALB, Auto Scaling de EC2,
+  RDS PostgreSQL Multi-AZ, Cognito con MFA, AWS WAF, CloudFront (CDN + cache) y Route 53.
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: chambalink.online
+    Description: Dominio raiz (zona alojada en Route 53).
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: ID de la zona alojada publica de Route 53 del dominio.
+  CertificateArn:
+    Type: String
+    Description: ARN del certificado ACM (us-east-1) para el dominio y *.dominio.
+  GitRepoUrl:
+    Type: String
+    Default: https://github.com/ChrisUJMD/rescatesv.git
+    Description: Repositorio publico con el codigo de la aplicacion.
+  GitBranch:
+    Type: String
+    Default: main
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t3.small, db.t4g.micro]
+  DBMultiAZ:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  AsgMinSize:
+    Type: Number
+    Default: 2
+  AsgMaxSize:
+    Type: Number
+    Default: 4
+  RateLimitPer5Min:
+    Type: Number
+    Default: 300
+    Description: Peticiones maximas por IP cada 5 minutos antes de que el WAF bloquee.
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil de instancia existente (en AWS Academy Learner Lab no se pueden crear roles IAM).
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Mappings:
+  # Lista de prefijos administrada por AWS con las IP de CloudFront hacia los origenes.
+  CloudFrontPrefixList:
+    us-east-1: {Id: pl-3b927c52}
+    us-west-2: {Id: pl-82a045eb}
+
+Resources:
+  # ===================================================================== RED (VPC en 2 zonas de disponibilidad)
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: rescatesv-vpc}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: rescatesv-igw}]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VPC, InternetGatewayId: !Ref InternetGateway}
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: rescatesv-publica-a}]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: rescatesv-publica-b}]
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: rescatesv-datos-a}]
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: rescatesv-datos-b}]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: rescatesv-rt-publica}]
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref InternetGateway}
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+  # Las subredes de datos no tienen ruta a Internet: la base de datos es inalcanzable desde fuera.
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: rescatesv-rt-datos}]
+  DataAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetA, RouteTableId: !Ref DataRouteTable}
+  DataAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetB, RouteTableId: !Ref DataRouteTable}
+
+  # ===================================================================== GRUPOS DE SEGURIDAD (minimo privilegio)
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - solo HTTPS desde CloudFront
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourcePrefixListId: !FindInMap [CloudFrontPrefixList, !Ref 'AWS::Region', Id]
+          Description: HTTPS desde CloudFront
+      Tags: [{Key: Name, Value: rescatesv-sg-alb}]
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 app - solo puerto 3000 desde el ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: App desde ALB}
+      Tags: [{Key: Name, Value: rescatesv-sg-app}]
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - solo PostgreSQL desde las instancias de la app
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSecurityGroup, Description: PostgreSQL desde app}
+      Tags: [{Key: Name, Value: rescatesv-sg-db}]
+
+  # ===================================================================== SECRETOS
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub rescatesv/${AWS::StackName}/app
+      Description: Secreto para firmar cookies y tokens CSRF de RescateSV
+      GenerateSecretString:
+        SecretStringTemplate: '{}'
+        GenerateStringKey: session_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ===================================================================== BASE DE DATOS (RDS PostgreSQL Multi-AZ)
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subredes privadas de datos en 2 AZ
+      SubnetIds: [!Ref DataSubnetA, !Ref DataSubnetB]
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub ${AWS::StackName}-db
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: !Ref DBInstanceClass
+      DBName: rescatesv
+      MasterUsername: rescatesv_admin
+      ManageMasterUserPassword: true
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !Ref DBMultiAZ
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: '08:00-08:30'
+      PreferredMaintenanceWindow: 'sun:09:00-sun:09:30'
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: false
+      AutoMinorVersionUpgrade: true
+      Tags: [{Key: Name, Value: rescatesv-db}, {Key: backup, Value: diario}]
+
+  # ===================================================================== AUTENTICACION (Cognito con MFA obligatorio)
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: rescatesv-usuarios
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: 'ON'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: false}
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 3
+      Schema:
+        - {Name: email, AttributeDataType: String, Required: true, Mutable: true}
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: RescateSV - codigo de verificacion
+        EmailMessage: 'Tu codigo de verificacion de RescateSV es {####}'
+      UserPoolTags: {Proyecto: RescateSV}
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub rescatesv-${AWS::AccountId}
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: rescatesv-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: [!Sub 'https://www.${DomainName}/auth/callback']
+      LogoutURLs: [!Sub 'https://www.${DomainName}/']
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits: {IdToken: minutes, AccessToken: minutes, RefreshToken: days}
+
+  # ===================================================================== BALANCEADOR DE CARGA
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: rescatesv-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+        - {Key: idle_timeout.timeout_seconds, Value: '60'}
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: rescatesv-tg
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 3000
+      TargetType: instance
+      HealthCheckPath: /api/v1/salud
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+        - {Key: load_balancing.algorithm.type, Value: round_robin}
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      # Por defecto se rechaza: solo pasa el trafico que trae el encabezado secreto que agrega CloudFront.
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Acceso directo no permitido}
+  ForwardFromCloudFront:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values: [!Select [2, !Split ['/', !Ref 'AWS::StackId']]]
+      Actions: [{Type: forward, TargetGroupArn: !Ref TargetGroup}]
+
+  # ===================================================================== COMPUTO (EC2 + Auto Scaling)
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: rescatesv-lt
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Name: !Ref InstanceProfileName}
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: rescatesv-app}, {Key: Proyecto, Value: RescateSV}]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Arranque automatico de cada instancia creada por el Auto Scaling Group.
+              set -euo pipefail
+              exec > >(tee /var/log/rescatesv-bootstrap.log) 2>&1
+              dnf install -y nodejs npm git jq
+              useradd --system --home /opt/rescatesv --shell /sbin/nologin rescatesv || true
+              rm -rf /opt/rescatesv
+              git clone --depth 1 --branch ${GitBranch} ${GitRepoUrl} /opt/rescatesv
+              cd /opt/rescatesv
+              npm install --omit=dev --no-audit --no-fund
+              APP_VERSION=$(git rev-parse --short HEAD)
+              # Credenciales: se leen de Secrets Manager en el arranque (nunca quedan en el codigo).
+              DB_SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id '${DbSecretArn}' --query SecretString --output text)
+              APP_SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id '${AppSecret}' --query SecretString --output text)
+              umask 077
+              cat > /etc/rescatesv.env <<EOF
+              NODE_ENV=production
+              PORT=3000
+              APP_VERSION=$APP_VERSION
+              PUBLIC_URL=https://www.${DomainName}
+              DB_HOST=${Database.Endpoint.Address}
+              DB_PORT=${Database.Endpoint.Port}
+              DB_NAME=rescatesv
+              DB_USER=$(echo "$DB_SECRET" | jq -r .username)
+              DB_PASSWORD='$(echo "$DB_SECRET" | jq -r .password)'
+              SESSION_SECRET='$(echo "$APP_SECRET" | jq -r .session_secret)'
+              ORIGIN_VERIFY=${OriginVerify}
+              COGNITO_REGION=${AWS::Region}
+              COGNITO_USER_POOL_ID=${UserPool}
+              COGNITO_CLIENT_ID=${UserPoolClient}
+              COGNITO_DOMAIN=https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+              EOF
+              chown rescatesv /etc/rescatesv.env
+              chown -R rescatesv /opt/rescatesv
+              cat > /etc/systemd/system/rescatesv.service <<EOF
+              [Unit]
+              Description=RescateSV
+              After=network-online.target
+              [Service]
+              User=rescatesv
+              WorkingDirectory=/opt/rescatesv
+              EnvironmentFile=/etc/rescatesv.env
+              ExecStart=/usr/bin/node src/server.js
+              Restart=always
+              RestartSec=3
+              NoNewPrivileges=true
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable --now rescatesv
+            - DbSecretArn: !GetAtt Database.MasterUserSecret.SecretArn
+              OriginVerify: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: PublicDefaultRoute
+    Properties:
+      AutoScalingGroupName: rescatesv-asg
+      LaunchTemplate: {LaunchTemplateId: !Ref LaunchTemplate, Version: !GetAtt LaunchTemplate.LatestVersionNumber}
+      MinSize: !Ref AsgMinSize
+      MaxSize: !Ref AsgMaxSize
+      DesiredCapacity: !Ref AsgMinSize
+      VPCZoneIdentifier: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      MetricsCollection: [{Granularity: 1Minute}]
+      Tags: [{Key: Proyecto, Value: RescateSV, PropagateAtLaunch: true}]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: {MinInstancesInService: 1, MaxBatchSize: 1, PauseTime: PT5M, WaitOnResourceSignals: false}
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 180
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}
+        TargetValue: 50
+
+  # ===================================================================== WAF (firewall de aplicaciones web)
+  WebACL:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: rescatesv-waf
+      Scope: CLOUDFRONT
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rescatesv-waf}
+      Rules:
+        - Name: LimiteDeTasaPorIP
+          Priority: 0
+          Action: {Block: {}}
+          Statement:
+            RateBasedStatement: {Limit: !Ref RateLimitPer5Min, AggregateKeyType: IP}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: LimiteDeTasaPorIP}
+        - Name: ReputacionIP
+          Priority: 1
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: ReputacionIP}
+        - Name: ReglasComunesOWASP
+          Priority: 2
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesCommonRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: ReglasComunesOWASP}
+        - Name: EntradasMaliciosasConocidas
+          Priority: 3
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: EntradasMaliciosasConocidas}
+        - Name: InyeccionSQL
+          Priority: 4
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: InyeccionSQL}
+
+  # ===================================================================== CDN Y CACHE (CloudFront)
+  ApiCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: rescatesv-api-60s
+        Comment: Cache corto para estadisticas publicas (respeta Cache-Control del origen)
+        MinTTL: 0
+        DefaultTTL: 60
+        MaxTTL: 300
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          CookiesConfig: {CookieBehavior: none}
+          HeadersConfig: {HeaderBehavior: none}
+          QueryStringsConfig: {QueryStringBehavior: all}
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: RescateSV
+        Enabled: true
+        Aliases: [!Sub 'www.${DomainName}', !Ref DomainName]
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        WebACLId: !GetAtt WebACL.Arn
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          - Id: alb
+            DomainName: !Sub 'origin.${DomainName}'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+        DefaultCacheBehavior:
+          TargetOriginId: alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad         # Managed-CachingDisabled (paginas dinamicas)
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # Managed-AllViewer (cookies, encabezados)
+        CacheBehaviors:
+          - PathPattern: /static/*
+            TargetOriginId: alb
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6         # Managed-CachingOptimized (1 ano)
+          - PathPattern: /api/v1/estadisticas
+            TargetOriginId: alb
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref ApiCachePolicy
+          - PathPattern: /api/v1/openapi.json
+            TargetOriginId: alb
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref ApiCachePolicy
+
+  # ===================================================================== DNS (Route 53)
+  OriginRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'origin.${DomainName}'
+      Type: A
+      AliasTarget: {DNSName: !GetAtt LoadBalancer.DNSName, HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID, EvaluateTargetHealth: true}
+  WwwRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'www.${DomainName}'
+      Type: A
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+  WwwRecordV6:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'www.${DomainName}'
+      Type: AAAA
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+  ApexRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+
+  # ===================================================================== MONITOREO
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: RescateSV
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Peticiones al ALB y errores","region":"${AWS::Region}","stat":"Sum","period":60,
+            "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbFull}"],[".","HTTPCode_Target_5XX_Count",".","."],[".","HTTPCode_ELB_4XX_Count",".","."]]}},
+           {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Tiempo de respuesta (s)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${AlbFull}"]]}},
+           {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Instancias en servicio (Auto Scaling)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","rescatesv-asg"],[".","GroupDesiredCapacity",".","."]]}},
+           {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"CPU promedio del grupo (%)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","rescatesv-asg"]]}},
+           {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"WAF: permitidas vs bloqueadas","region":"us-east-1","stat":"Sum","period":300,
+            "metrics":[["AWS/WAFV2","AllowedRequests","WebACL","rescatesv-waf","Rule","ALL"],[".","BlockedRequests",".",".",".","."]]}},
+           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"RDS: conexiones y CPU","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/RDS","DatabaseConnections","DBInstanceIdentifier","${AWS::StackName}-db"],[".","CPUUtilization",".","."]]}}
+          ]}
+        - AlbFull: !GetAtt LoadBalancer.LoadBalancerFullName
+
+Outputs:
+  SitioWeb:
+    Value: !Sub 'https://www.${DomainName}'
+  CloudFrontDominio:
+    Value: !GetAtt Distribution.DomainName
+  CloudFrontId:
+    Value: !Ref Distribution
+  AlbDns:
+    Value: !GetAtt LoadBalancer.DNSName
+  BaseDeDatosEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  CognitoUserPoolId:
+    Value: !Ref UserPool
+  CognitoClientId:
+    Value: !Ref UserPoolClient
+  CognitoLogin:
+    Value: !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+  WafArn:
+    Value: !GetAtt WebACL.Arn
