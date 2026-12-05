@@ -37,9 +37,9 @@
 
 ### 4. Pérdida completa de la región us-east-1
 1. En **us-west-2**, restaurar la copia más reciente del snapshot desde el almacén de AWS Backup.
-2. Desplegar `infra/rescatesv.yaml` en us-west-2. La plantilla ya incluye la lista de prefijos de CloudFront de esa región.
+2. Desplegar `infra/rescatesv.yaml` en us-west-2 (la plantilla no depende de la región).
 3. Apuntar la app a la base restaurada.
-4. Actualizar el origen de CloudFront o los registros de Route 53. Ambos servicios son globales.
+4. En Cloudflare, cambiar los CNAME `www` y `@` al DNS del nuevo ALB. El cambio es inmediato porque Cloudflare hace de proxy.
 
 ## Pruebas periódicas
 - Mensual: restaurar el último snapshot en una instancia temporal y verificar los datos.
