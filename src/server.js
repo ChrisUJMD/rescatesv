@@ -296,7 +296,7 @@ function crearApp(store) {
       if (url.pathname !== '/api/v1/salud') console.log(JSON.stringify({ t: new Date().toISOString(), m: req.method, p: url.pathname, s: res.statusCode, ms: Date.now() - inicio, ip: req.headers['x-forwarded-for'] || req.socket.remoteAddress }));
     });
     try {
-      // Defensa en profundidad: si se configuró ORIGIN_VERIFY, solo se acepta tráfico que pasó por CloudFront.
+      // Defensa en profundidad: si se configuró ORIGIN_VERIFY, solo se acepta tráfico que pasó por la CDN (Cloudflare).
       if (config.originVerify && url.pathname !== '/api/v1/salud' && req.headers['x-origin-verify'] !== config.originVerify) {
         throw new HttpError(403, 'Acceso directo no permitido');
       }

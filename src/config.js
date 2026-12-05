@@ -11,7 +11,7 @@ module.exports = {
   isProduction: env.NODE_ENV === 'production',
   // Secreto para firmar cookies y tokens CSRF. Compartido por todas las instancias.
   sessionSecret: env.SESSION_SECRET || 'solo-para-desarrollo-cambiar',
-  // Encabezado secreto que CloudFront agrega; el ALB/app rechaza tráfico que no venga de CloudFront.
+  // Encabezado secreto que la CDN (Cloudflare) agrega; el ALB y la app rechazan tráfico que no venga de la CDN.
   originVerify: env.ORIGIN_VERIFY || '',
   devAuth: env.DEV_AUTH === '1',
   db: env.DB_HOST
